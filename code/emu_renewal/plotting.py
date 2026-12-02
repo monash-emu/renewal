@@ -25,7 +25,7 @@ from matplotlib.gridspec import GridSpec
 from mpl_toolkits.axes_grid1 import make_axes_locatable
 import matplotlib as mpl
 import matplotlib.colors as mcolors
-from matplotlib.patches import Patch
+from matplotlib.patches import Patch, Rectangle
 
 from emu_renewal.calibration import StandardCalib
 from emu_renewal.constants import (
@@ -66,7 +66,6 @@ from emu_renewal.inputs import (
     scale_oxcgrt_pols,
     get_oxcgrt,
     get_oxcgrt_weight_cols,
-    get_proc_oxcgrt_aligned,
 )
 from emu_renewal.outputs import (
     get_idatas_for_analysis_type,
@@ -654,88 +653,183 @@ def plot_weights_by_country(
     return fig
 
 
-def plot_manuscript_policy_weight_kdes(
+def plot_manuscript_policy_weight_figure(
     analysis_paths: Dict[str, Dict[str, Path]],
-    panel_countries: List[str],
+    kde_countries: List[str],
+    summary: pd.DataFrame,
+    countries_by_cont: Dict[str, List[str]],
     analysis_type: str = "oxcgrt_floored",
-    n_cols: int = 3,
+    n_kde_cols: int = 2,
+    max_dev: float = 2.5,
+    row_mm: float = 3.3,
 ) -> plt.figure:
-    """Manuscript grid of OxCGRT policy-weight posterior KDEs.
+    """Two-panel manuscript figure of OxCGRT policy weights.
 
-    Expects panel_countries ordered as continent rows (CONT_CMAP order,
-    excluding Oceania) with n_cols countries per continent. Policy names
-    appear once in a shared legend below the grid.
+    Panel A shows policy-weight posterior KDEs for exemplar countries
+    (continent rows, n_kde_cols countries per continent). Panel B shows
+    the boundary-mass log-odds B of each weight for all countries in
+    countries_by_cont. Policy colours from panel A are repeated as a strip
+    above the panel B columns.
 
     Args:
         analysis_paths: Paths for the runs by country / analysis
-        panel_countries: ISO3 codes in row-major panel order
+        kde_countries: ISO3 codes for panel A in row-major order, ordered as
+            continent rows (CONT_CMAP order, excluding Oceania)
+        summary: Output of get_policy_weight_summary
+        countries_by_cont: Continent code to ordered ISO3 lists for panel B
         analysis_type: Weighted policy analysis type
-        n_cols: Number of subplot columns (countries per continent)
+        n_kde_cols: Number of panel A columns (countries per continent)
+        max_dev: Symmetrical colour-scale limit for B
+        row_mm: Vertical space per country row of panel B in millimetres
 
     Returns:
         The figure
     """
-    plt.style.use("ggplot")
+    plt.style.use("default")
     plt.rcParams["pdf.fonttype"] = 42
     plt.rcParams["font.sans-serif"] = ["Arial"]
 
-    n_rows = int(np.ceil(len(panel_countries) / n_cols))
-    fig, axes = plt.subplots(
-        n_rows,
-        n_cols,
-        figsize=[160 * MM, 42 * MM * n_rows],
-        sharex=True,
-        sharey=False,
+    policies = OXCGRT_COLMAP["custom"]
+    blocks = [(c, countries_by_cont[c]) for c in CONT_CMAP if countries_by_cont.get(c)]
+    n_countries = sum(len(group) for _, group in blocks)
+    top_mm, bottom_mm, gap_mm = 30.0, 24.0, 2.5
+    fig_w = 180 * MM
+    fig_h_mm = top_mm + row_mm * n_countries + gap_mm * (len(blocks) - 1) + bottom_mm
+    fig = plt.figure(figsize=(fig_w, fig_h_mm * MM))
+    top = 1.0 - top_mm / fig_h_mm
+    bottom = bottom_mm / fig_h_mm
+
+    # Panel A: policy-weight posterior densities for exemplar countries
+    n_kde_rows = int(np.ceil(len(kde_countries) / n_kde_cols))
+    kde_grid = fig.add_gridspec(
+        n_kde_rows,
+        n_kde_cols,
+        left=0.07,
+        right=0.47,
+        top=1.0 - 10.0 / fig_h_mm,
+        bottom=bottom,
+        hspace=0.22,
+        wspace=0.08,
     )
-    flat_axes = np.atleast_1d(axes).ravel()
     x_vals = np.linspace(-0.05, 1.05, 200)
-
-    for c, iso3 in enumerate(panel_countries):
-        ax = flat_axes[c]
-        idata = az.from_netcdf(analysis_paths[iso3][analysis_type] / "idata_filtered.nc")
-        weights = idata.posterior["ts_weights"].to_dataframe().unstack("ts_weights_dim_0")
-        weights.columns = get_oxcgrt_weight_cols(weights.shape[1])
-        for pol in weights.columns:
-            kde = gaussian_kde(weights[pol])
-            colour = OXCGRT_LOCATION_LINE_CMAP.get(pol, "gray")
-            ax.plot(x_vals, kde(x_vals), color=colour, label=LOCATION_NAME_MAP[pol], linewidth=1.0)
-            ax.fill_between(x_vals, kde(x_vals), alpha=0.05, color=colour)
-        ax.set_title(get_country_short_name(iso3), fontsize=8)
-        ax.set_yticks([])
-        ax.tick_params(labelsize=6)
-        if c // n_cols < n_rows - 1:
+    kde_axes = []
+    with plt.style.context("ggplot"):
+        for c, iso3 in enumerate(kde_countries):
+            r, col = divmod(c, n_kde_cols)
+            ax = fig.add_subplot(kde_grid[r, col], sharex=kde_axes[0] if kde_axes else None)
+            kde_axes.append(ax)
+            weights = get_weight_posts(analysis_paths[iso3][analysis_type], analysis_type)
+            for pol in weights.columns:
+                kde = gaussian_kde(weights[pol])
+                colour = OXCGRT_LOCATION_LINE_CMAP.get(pol, "gray")
+                ax.plot(x_vals, kde(x_vals), color=colour, label=OXCGRT_LOCS[pol], linewidth=1.0)
+                ax.fill_between(x_vals, kde(x_vals), alpha=0.05, color=colour)
+            ax.set_title(get_country_short_name(iso3), fontsize=8, pad=3)
+            ax.set_ylim(bottom=0.0)
+            ax.set_yticks([])
             ax.set_xticks([0.0, 0.5, 1.0])
-            ax.tick_params(labelbottom=False)
+            ax.tick_params(labelsize=7)
+            if r < n_kde_rows - 1:
+                ax.tick_params(labelbottom=False)
+            else:
+                ax.set_xlabel(r"$\omega$", fontsize=8, labelpad=1)
 
-    for ax in flat_axes[len(panel_countries) :]:
-        ax.axis("off")
-
-    handles, labels = flat_axes[0].get_legend_handles_labels()
+    continents = [c for c in CONT_CMAP if c != "OC"]
+    for ax, cont in zip(kde_axes[::n_kde_cols], continents):
+        ax.annotate(
+            pc.convert_continent_code_to_continent_name(cont),
+            xy=(0.0, 0.5),
+            xycoords="axes fraction",
+            xytext=(-6, 0),
+            textcoords="offset points",
+            rotation=90,
+            ha="right",
+            va="center",
+            fontsize=9,
+        )
+    handles, labels = kde_axes[0].get_legend_handles_labels()
     fig.legend(
         handles,
         labels,
         loc="lower center",
-        ncol=4,
-        fontsize=6.5,
+        ncol=2,
+        fontsize=7,
         frameon=False,
-        bbox_to_anchor=(0.5, 0.0),
+        bbox_to_anchor=(0.27, 0.0),
     )
-    fig.tight_layout(rect=[0.06, 0.06, 1.0, 1.0])
-    fig.subplots_adjust(wspace=0.3)
 
-    continents = [c for c in CONT_CMAP if c != "OC"]
-    row_titles = [pc.convert_continent_code_to_continent_name(c) for c in continents]
-    for ax, title in zip(flat_axes[::n_cols], row_titles):
+    # Panel B: boundary-mass log-odds of policy weights for all countries
+    mat_grid = fig.add_gridspec(
+        len(blocks),
+        1,
+        left=0.67,
+        right=0.98,
+        top=top,
+        bottom=bottom,
+        height_ratios=[len(group) for _, group in blocks],
+        hspace=gap_mm / row_mm / (n_countries / len(blocks)),
+    )
+    mat_axes = []
+    for i_block, (cont, group) in enumerate(blocks):
+        ax = fig.add_subplot(mat_grid[i_block], sharex=mat_axes[0] if mat_axes else None)
+        mat_axes.append(ax)
+        tilts = summary.loc[group, policies].to_numpy(dtype=float)
+        img = ax.imshow(tilts, cmap="RdBu_r", vmin=-max_dev, vmax=max_dev, aspect="auto")
+        ax.set_yticks(range(len(group)), [get_country_short_name(i) for i in group])
+        ax.set_xticks(np.arange(len(policies) + 1) - 0.5, minor=True)
+        ax.set_yticks(np.arange(len(group) + 1) - 0.5, minor=True)
+        ax.grid(which="minor", color="white", linewidth=0.5)
+        ax.tick_params(which="minor", length=0)
+        ax.tick_params(labelsize=7)
+        ax.tick_params(axis="x", which="major", top=False, bottom=False, labeltop=False, labelbottom=False)
+
+    # Policy names on top, with a colour strip linking columns to panel A
+    top_ax = mat_axes[0]
+    top_ax.tick_params(axis="x", which="major", labeltop=True, pad=9)
+    top_ax.set_xticks(range(len(policies)), [OXCGRT_LOCS[p] for p in policies], rotation=55.0, ha="left", fontsize=7)
+    for i_pol, pol in enumerate(policies):
+        top_ax.add_patch(
+            Rectangle(
+                (i_pol - 0.42, -1.25),
+                0.84,
+                0.55,
+                color=OXCGRT_LOCATION_LINE_CMAP.get(pol, "gray"),
+                clip_on=False,
+                linewidth=0,
+            )
+        )
+
+    # Continent labels to the left of the country names, aligned across blocks
+    fig.canvas.draw()
+    renderer = fig.canvas.get_renderer()
+    inv = fig.transFigure.inverted()
+    label_left = min(
+        inv.transform(lab.get_window_extent(renderer))[0, 0]
+        for ax in mat_axes
+        for lab in ax.get_yticklabels()
+    )
+    stagger = {"NA": -0.025}
+    for ax, (cont, _) in zip(mat_axes, blocks):
         bbox = ax.get_position()
         fig.text(
-            bbox.x0 - 0.04,
+            label_left - 0.012 + stagger.get(cont, 0.0),
             (bbox.y0 + bbox.y1) / 2,
-            title,
+            pc.convert_continent_code_to_continent_name(cont),
             ha="right",
             va="center",
             fontsize=9,
             rotation=90,
         )
+
+    mat_left, mat_right = mat_axes[0].get_position().x0, mat_axes[0].get_position().x1
+    cax = fig.add_axes([mat_left, 11.0 / fig_h_mm, mat_right - mat_left, 2.5 / fig_h_mm])
+    bar = fig.colorbar(img, cax=cax, orientation="horizontal")
+    bar.set_label(r"$B=\log\!\left[P(\omega>0.9)/P(\omega<0.1)\right]$", fontsize=8)
+    bar.ax.tick_params(labelsize=7)
+
+    # Panel letters
+    for letter, x in (("A", 0.01), ("B", label_left - 0.07)):
+        fig.text(x, 1.0 - 4.0 / fig_h_mm, letter, fontsize=11, fontweight="bold", va="top")
 
     plt.close()
     return fig
@@ -861,56 +955,44 @@ def compare_proc_pol(
 
 
 def get_manuscript_proc_panel_countries(
-    analysis_paths: Dict[str, Dict[str, Path]],
-    countries: List[str],
+    prop_better: Dict[str, float],
+    n_per_cont: int = 3,
+    seed: int = 42,
 ) -> Tuple[List[str], pd.DataFrame]:
-    """Select manuscript panel countries from residual–OxCGRT agreement.
+    """Select manuscript panel countries from the dispersion comparison.
 
-    For each continent except Oceania, pick three countries where possible:
-    lowest mean relative difference, highest Spearman, and lowest Spearman
-    between the no-scaling residual process and custom OxCGRT indices.
+    For each continent except Oceania, split the continent's countries into
+    n_per_cont equal-sized groups by P(residual-process dispersion lower
+    under OxCGRT floored scaling than under no scaling), the quantity mapped
+    in Figure 3, then draw one country at random from each group.
+    Countries are ordered from the highest to the lowest group.
 
     Args:
-        analysis_paths: Paths for the runs by country / analysis
-        countries: Candidate ISO3 codes
+        prop_better: ISO3 to P(dispersion improved vs baseline)
+        n_per_cont: Number of groups (and so countries) per continent
+        seed: Seed for the random draw within each group
 
     Returns:
-        Ordered panel ISO3 list (rows = continents, cols = tiers) and
+        Ordered panel ISO3 list (rows = continents, cols = groups) and
         a dataframe describing the selection
     """
-    countries_by_cont = get_countries_by_continent(countries)
-    oxcgrt_data = get_oxcgrt_data()
-    custom_cols = OXCGRT_COLMAP["custom"]
-
-    mean_rel = {}
-    spearman = {}
-    for iso3 in countries:
-        proc_ox = get_proc_oxcgrt_aligned(iso3, custom_cols, analysis_paths, oxcgrt_data)
-        mean_rel[iso3] = float(((proc_ox["proc"] - proc_ox["ox"]).abs() / proc_ox["ox"].abs()).mean())
-        spearman[iso3] = float(spearmanr(proc_ox["proc"], proc_ox["ox"]).statistic)
-
+    rng = np.random.default_rng(seed)
+    countries_by_cont = get_countries_by_continent(list(prop_better))
     continents = [c for c in CONT_CMAP if c != "OC"]
     selection = []
     for cont in continents:
-        cont_name = pc.convert_continent_code_to_continent_name(cont)
-        cont_countries = countries_by_cont[cont]
-        best_rel = sorted(cont_countries, key=lambda c: mean_rel[c])[0]
-        by_sp = sorted(cont_countries, key=lambda c: spearman[c], reverse=True)
-        best_sp = next((c for c in by_sp if c != best_rel), by_sp[0])
-        worst_sp = next((c for c in reversed(by_sp) if c not in (best_rel, best_sp)), by_sp[-1])
-        for iso3, tier in [
-            (best_rel, "rel_low"),
-            (best_sp, "spearman_high"),
-            (worst_sp, "spearman_low"),
-        ]:
+        cont_probs = pd.Series({c: prop_better[c] for c in countries_by_cont[cont]})
+        groups = pd.qcut(cont_probs.rank(method="first"), n_per_cont, labels=False)
+        for group in reversed(range(n_per_cont)):
+            pool = sorted(groups.index[groups == group])
+            iso3 = str(rng.choice(pool))
             selection.append(
                 {
-                    "continent": cont_name,
-                    "tier": tier,
+                    "continent": pc.convert_continent_code_to_continent_name(cont),
+                    "group": n_per_cont - group,
                     "iso3": iso3,
                     "country": get_country_name(iso3),
-                    "mean_rel_diff": mean_rel[iso3],
-                    "spearman": spearman[iso3],
+                    "prop_better": prop_better[iso3],
                 }
             )
 
@@ -929,7 +1011,7 @@ def style_manuscript_proc_grid(
 
     Caps each panel y-limit from the taller of the no_scaling /
     oxcgrt_floored residual medians, drops ticks, and adds continent row
-    labels. Optional column footer titles are used by Figure 2 only.
+    labels, with optional column footer titles.
 
     Args:
         fig: Figure from compare_proc_pol / compare_proc_versus_weighted
@@ -946,6 +1028,7 @@ def style_manuscript_proc_grid(
     row_titles = [pc.convert_continent_code_to_continent_name(c) for c in continents]
 
     for ax, iso3 in zip(fig.axes, panel_countries):
+        ax.set_title(get_country_short_name(iso3))
         proc_maxes = []
         for analysis in ("no_scaling", "oxcgrt_floored"):
             proc = pd.read_hdf(analysis_paths[iso3][analysis] / "spaghetti.h5")["process"]
@@ -1451,7 +1534,8 @@ def plot_dispersion_evidence_figure(
 
     # Explicit positions so the colourbar shares the map's vertical span
     # (equal-aspect geography otherwise leaves tall empty padding).
-    fig_w, fig_h = 210 * MM, 78 * MM
+    # Match landscape manuscript size used by Figure 4.
+    fig_w, fig_h = 270 * MM, 100 * MM
     fig = plt.figure(figsize=[fig_w, fig_h])
     map_left, map_bottom, map_height = 0.06, 0.08, 0.86
     map_width = map_height * (fig_h / fig_w) * 2.05
@@ -1471,16 +1555,16 @@ def plot_dispersion_evidence_figure(
     world["centroid"] = world.geometry.centroid
     world[world["small"]].set_geometry("centroid").plot(
         ax=map_ax,
-        markersize=5,
+        markersize=6.5,
         column="prop_better",
         cmap=cmap,
         vmin=vmin,
         vmax=vmax,
         edgecolor="black",
-        linewidth=0.3,
+        linewidth=0.4,
         zorder=3,
     )
-    world.boundary.plot(ax=map_ax, color="black", linewidth=0.2)
+    world.boundary.plot(ax=map_ax, color="black", linewidth=0.25)
     map_ax.set_aspect("equal", adjustable="box")
     map_ax.set_xticks([])
     map_ax.set_yticks([])
@@ -1493,7 +1577,7 @@ def plot_dispersion_evidence_figure(
         ScalarMappable(norm=Normalize(vmin=vmin, vmax=vmax), cmap=cmap),
         cax=cax,
     )
-    cbar.ax.tick_params(labelsize=7)
+    cbar.ax.tick_params(labelsize=9)
 
     kde_height = (map_pos.height - n_ex * title_band - (n_ex - 1) * kde_gap) / n_ex
     kde_axes = []
@@ -1512,13 +1596,13 @@ def plot_dispersion_evidence_figure(
             ax=ax,
             palette=colours,
             alpha=0.1,
-            linewidth=1.5,
+            linewidth=2.0,
             common_norm=False,
             legend=False,
         )
         ax.vlines(likes.median(), 0, 0.1, colors=colours, transform=ax.get_xaxis_transform())
         p_better = prop_better[iso3]
-        ax.set_title(f"{get_country_name(iso3)} ({p_better:.2f})", fontsize=8, pad=2)
+        ax.set_title(f"{get_country_name(iso3)} ({p_better:.2f})", fontsize=10, pad=2)
         ax.set_xlim(0, likes.quantile(0.999).max())
         ax.set_yticks([])
         ax.set_ylabel("")
@@ -1530,7 +1614,7 @@ def plot_dispersion_evidence_figure(
     ]
     kde_axes[-1].legend(
         handles=legend_handles,
-        fontsize=5.5,
+        fontsize=7,
         frameon=False,
         loc="upper right",
         borderaxespad=0.2,
@@ -2258,90 +2342,6 @@ def plot_policy_weight_heatmap(
     return fig
 
 
-def plot_manuscript_policy_weights(
-    summary: pd.DataFrame,
-    countries_by_cont: Dict[str, List[str]],
-    max_dev: float = 2.5,
-    row_mm: float = 3.4,
-) -> plt.figure:
-    """Single-page manuscript matrix of boundary-mass log-odds B.
-
-    Args:
-        summary: Output of get_policy_weight_summary
-        countries_by_cont: Continent code to ordered ISO3 lists (empty ok)
-        max_dev: Symmetrical colour-scale limit
-        row_mm: Vertical space per country row in millimetres
-        cont_label_x: Axes-fraction x position of each continent label
-            (negative = left of the matrix). Defaults keep AF/AS/EU aligned
-            and offset NA/SA so the short blocks do not clash.
-
-    Returns:
-        The figure
-    """
-    plt.style.use("default")
-    plt.rcParams["pdf.fonttype"] = 42
-    plt.rcParams["font.sans-serif"] = ["Arial"]
-
-    policies = OXCGRT_COLMAP["custom"]
-    blocks = [(c, countries_by_cont[c]) for c in CONT_CMAP if countries_by_cont.get(c)]
-    n_countries = sum(len(group) for _, group in blocks)
-    n_blocks = len(blocks)
-
-    fig_w = 140 * MM
-    fig_h = (20.0 + row_mm * n_countries + 2.5 * (n_blocks - 1)) * MM
-    gridspec = {
-        "height_ratios": [len(group) for _, group in blocks],
-        "hspace": 0.12,
-    }
-    fig, axes = plt.subplots(n_blocks, 1, sharex=True, figsize=(fig_w, fig_h), gridspec_kw=gridspec)
-
-    # Grid plotting
-    label_x={
-        "AF": -0.17,
-        "AS": -0.17,
-        "EU": -0.17,
-        "NA": -0.19,
-        "SA": -0.15,
-    }
-    for ax, (cont, group) in zip(axes, blocks):
-        tilts = summary.loc[group, policies].to_numpy(dtype=float)
-        img = ax.imshow(tilts, cmap="RdBu_r", vmin=-max_dev, vmax=max_dev, aspect="auto")
-        ax.set_yticks(range(len(group)), [get_country_short_name(i) for i in group])
-        ax.set_xticks(np.arange(len(policies) + 1) - 0.5, minor=True)
-        ax.set_yticks(np.arange(len(group) + 1) - 0.5, minor=True)
-        ax.grid(which="minor", color="white", linewidth=0.5)
-        ax.tick_params(which="minor", length=0)
-        ax.tick_params(labelsize=6.5)
-        ax.text(
-            label_x[cont],
-            0.5,
-            pc.convert_continent_code_to_continent_name(cont),
-            transform=ax.transAxes,
-            rotation=90,
-            ha="center",
-            va="center",
-            fontsize=7,
-            clip_on=False,
-        )
-
-    # Ticks
-    axes[0].xaxis.set_ticks_position("top")
-    i_pols = range(len(policies))
-    pol_names = [OXCGRT_LOCS[p] for p in policies]
-    axes[0].set_xticks(i_pols, pol_names, rotation=55.0, ha="left", fontsize=6.5)
-    for ax in axes[1:]:
-        ax.tick_params(labeltop=False, labelbottom=False, top=False, bottom=False)
-
-    # Coloru bar
-    fig.subplots_adjust(left=0.26, right=0.98, top=0.88, bottom=0.10)
-    bar = fig.colorbar(img, ax=axes, location="bottom", aspect=40, pad=0.04, shrink=0.85)
-    bar.set_label(r"$B=\log\!\left[P(\omega>0.9)/P(\omega<0.1)\right]$", fontsize=7)
-    bar.ax.tick_params(labelsize=6.5)
-
-    plt.close()
-    return fig
-
-
 def plot_effect_scatter(
     metrics: pd.DataFrame,
 ) -> plt.figure:
@@ -2417,12 +2417,12 @@ def plot_policy_mobility_strength_scatter(
     fig, axes = plt.subplots(
         1,
         n_panels,
-        figsize=[75 * MM * n_panels, 95 * MM],
+        figsize=[135 * MM * n_panels, 170 * MM],
         sharex=True,
         sharey=True,
     )
     axes = np.atleast_1d(axes)
-    
+
     # No mobility analyses for Oceania
     cont_cmap = {k: v for k, v in CONT_CMAP.items() if k != "OC"}
 
@@ -2433,41 +2433,41 @@ def plot_policy_mobility_strength_scatter(
             cont_mask = panel["continent"] == cont
             supported_mask = panel["prop_better_policy"] > 0.5
             cont_label = pc.convert_continent_code_to_continent_name(cont)
-            
+
             supported = panel.loc[cont_mask & supported_mask]
             ax.scatter(
                 supported["strength_policy"],
                 supported[ycol],
                 color=colour,
                 edgecolors="k",
-                s=45,
+                s=80,
                 label=cont_label,
                 alpha=0.8,
             )
-            
+
             unsupported = panel.loc[cont_mask & ~supported_mask]
             ax.scatter(
                 unsupported["strength_policy"],
                 unsupported[ycol],
                 color=colour,
                 edgecolors="k",
-                s=8,
+                s=14,
                 marker="s",
                 alpha=0.8,
             )
-        
+
         ax.plot([0.0, 1.0], [0, 1.0], color="0.5", linestyle="--")
         ax.set_xlim(0.0, 1.0)
         ax.set_ylim(0.0, 1.0)
         ax.set_aspect("equal", adjustable="box")
-        ax.set_xlabel(r"OxCGRT floored strength ($1-f^{m}$)", fontsize=7)
+        ax.set_xlabel(r"OxCGRT floored strength ($1-f^{m}$)", fontsize=12)
         if i == 0:
-            ax.set_ylabel(r"Mobility strength ($1-f^{m}$)", fontsize=7)
-        ax.set_title(ANALYSIS_NAMES[mob], fontsize=8)
-        ax.tick_params(labelsize=6)
+            ax.set_ylabel(r"Mobility strength ($1-f^{m}$)", fontsize=12)
+        ax.set_title(ANALYSIS_NAMES[mob], fontsize=14)
+        ax.tick_params(labelsize=10)
         rho, _ = spearmanr(panel["strength_policy"], panel[ycol])
         txt = f"Spearman $\\rho$ = {rho:.2f}"
-        ax.text(0.95, 0.05, txt, transform=ax.transAxes, ha="right", va="bottom", fontsize=6.5)
+        ax.text(0.95, 0.05, txt, transform=ax.transAxes, ha="right", va="bottom", fontsize=11)
 
     cont_handles = []
     for cont, colour in cont_cmap.items():
@@ -2475,7 +2475,7 @@ def plot_policy_mobility_strength_scatter(
         patch = Patch(facecolor=colour, edgecolor="k", label=cont_name)
         cont_handles.append(patch)
 
-    fig.legend(handles=cont_handles, loc="lower center", ncol=3, frameon=False, fontsize=6)
+    fig.legend(handles=cont_handles, loc="lower center", ncol=3, frameon=False, fontsize=10)
     fig.tight_layout(rect=[0, 0.10, 1, 1])
     fig.subplots_adjust(wspace=0.08)
     plt.close()
@@ -2506,10 +2506,11 @@ def plot_policy_mobility_floor_pairs(
     plt.style.use("default")
 
     n_panels = len(mob_analyses)
-    fig, axes = plt.subplots(n_panels, 1, figsize=[180 * MM, 55 * MM * n_panels], sharex=False)
+    # Match landscape manuscript width used by Figure 4 (~270 mm).
+    fig, axes = plt.subplots(n_panels, 1, figsize=[270 * MM, 82 * MM * n_panels], sharex=False)
     axes = np.atleast_1d(axes)
 
-    for ax, mob in zip(axes, mob_analyses):
+    for i_panel, (ax, mob) in enumerate(zip(axes, mob_analyses)):
 
         # Data plotting
         ycol = f"floor_{mob}"
@@ -2523,9 +2524,9 @@ def plot_policy_mobility_floor_pairs(
         xs = np.arange(len(panel))
         for x, (iso3, row) in zip(xs, panel.iterrows()):
             colour = CONT_CMAP.get(row["continent"], "0.4")
-            ax.plot([x, x], [row["floor_policy"], row[ycol]], color="0.75", linewidth=0.6, zorder=1)
-            ax.scatter(x, row["floor_policy"], marker="s", s=15, facecolors=colour, edgecolors="k", linewidths=0.7, zorder=2)
-            ax.scatter(x, row[ycol], marker="o", s=16, facecolors=colour, edgecolors="k", linewidths=0.7, zorder=2)
+            ax.plot([x, x], [row["floor_policy"], row[ycol]], color="0.75", linewidth=0.9, zorder=1)
+            ax.scatter(x, row["floor_policy"], marker="s", s=28, facecolors=colour, edgecolors="k", linewidths=0.9, zorder=2)
+            ax.scatter(x, row[ycol], marker="o", s=30, facecolors=colour, edgecolors="k", linewidths=0.9, zorder=2)
 
         # Continent separators and labels
         boundaries = []
@@ -2535,26 +2536,28 @@ def plot_policy_mobility_floor_pairs(
                 continue
             boundaries.append((cont, idx[0], idx[-1]))
             if idx[0] > 0:
-                ax.axvline(idx[0] - 0.5, color="0.85", linewidth=0.7, zorder=0)
+                ax.axvline(idx[0] - 0.5, color="0.85", linewidth=1.0, zorder=0)
         for cont, left, right in boundaries:
             cont_name = pc.convert_continent_code_to_continent_name(cont)
+            if i_panel == len(axes) - 1 and cont == "SA":
+                cont_name = "S. America"
             trans = ax.get_xaxis_transform()
-            ax.text((left + right) / 2, 1.02, cont_name, transform=trans, ha="center", va="bottom", fontsize=6, clip_on=False)
+            ax.text((left + right) / 2, 1.02, cont_name, transform=trans, ha="center", va="bottom", fontsize=9, clip_on=False)
 
         # Cosmetics
         ax.set_xlim(-0.5, len(panel) - 0.5)
         ax.set_ylim(0.0, 1.0)
-        ax.set_ylabel("floor", fontsize=7)
-        ax.set_title(f"OxCGRT floored vs {ANALYSIS_NAMES[mob]}", fontsize=8, pad=12)
+        ax.set_ylabel("floor", fontsize=10)
+        ax.set_title(f"OxCGRT floored vs {ANALYSIS_NAMES[mob]}", fontsize=12, pad=16)
         ax.set_xticks(xs)
-        ax.set_xticklabels([get_country_short_name(i) for i in panel.index], rotation=90, fontsize=4.5)
-        ax.tick_params(axis="y", labelsize=6)
+        ax.set_xticklabels([get_country_short_name(i) for i in panel.index], rotation=90, fontsize=7)
+        ax.tick_params(axis="y", labelsize=9)
 
     # Legend on first panel only
-    pol_handle = plt.Line2D([0], [0], marker="s", color="k", linestyle="None", markersize=5, label="OxCGRT floored")
-    mob_handle = plt.Line2D([0], [0], marker="o", color="k", linestyle="None", markersize=5, label="mobility")
+    pol_handle = plt.Line2D([0], [0], marker="s", color="k", linestyle="None", markersize=7, label="OxCGRT floored")
+    mob_handle = plt.Line2D([0], [0], marker="o", color="k", linestyle="None", markersize=7, label="mobility")
     shape_handles = [pol_handle, mob_handle]
-    axes[0].legend(handles=shape_handles, loc="upper right", fontsize=5.5, frameon=False)
+    axes[0].legend(handles=shape_handles, loc="upper right", fontsize=8, frameon=False)
 
     fig.tight_layout()
     plt.close()
